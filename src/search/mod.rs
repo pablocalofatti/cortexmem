@@ -123,7 +123,7 @@ impl<'a> HybridSearcher<'a> {
             });
             let final_score = apply_boosts(
                 *rrf_score,
-                &obs.updated_at,
+                obs.last_activity_at(),
                 obs.access_count,
                 feedback_count,
             );

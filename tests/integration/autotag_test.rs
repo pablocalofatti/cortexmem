@@ -105,3 +105,18 @@ fn should_not_overwrite_provided_concepts() {
     let concepts = saved.concepts.unwrap();
     assert_eq!(concepts, vec!["my-concept"]);
 }
+
+#[test]
+fn should_not_turn_redaction_markers_into_concepts() {
+    let text = "ssh host creds: key [REDACTED:aws_access_key] and [REDACTED:gitlab_token] for the ssh host";
+
+    let keywords = cortexmem::memory::autotag::extract_keywords(text, 6);
+
+    assert!(keywords.iter().any(|k| k == "ssh"), "{keywords:?}");
+    assert!(
+        keywords.iter().all(|k| !k.contains("redacted")
+            && !k.contains("aws_access_key")
+            && !k.contains("gitlab_token")),
+        "{keywords:?}"
+    );
+}

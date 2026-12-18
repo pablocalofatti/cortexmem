@@ -1,5 +1,5 @@
 use crate::db::{Observation, Prompt};
-use crate::memory::CompactionStats;
+use crate::memory::{CompactionStats, DedupResult, PromptSaveResult, SaveResult};
 
 pub fn format_compact(observations: &[Observation]) -> String {
     if observations.is_empty() {
@@ -93,5 +93,24 @@ pub fn format_compaction(stats: &CompactionStats) -> String {
     format!(
         "Compaction complete: {} promoted, {} archived, {} unchanged",
         stats.promoted, stats.archived, stats.unchanged,
+    )
+}
+
+pub fn format_save_result(result: &SaveResult) -> String {
+    let status = match &result.dedup_status {
+        DedupResult::NewContent => "saved",
+        DedupResult::HashMatch(_) => "duplicate detected (skipped)",
+        DedupResult::TopicKeyUpsert(_) => "updated (topic_key upsert)",
+    };
+    format!(
+        "Observation {}: id={}, embedded={}, redacted={}",
+        status, result.id, result.was_embedded, result.redacted
+    )
+}
+
+pub fn format_prompt_save_result(result: &PromptSaveResult) -> String {
+    format!(
+        "Prompt saved: id={}, redacted={}",
+        result.id, result.redacted
     )
 }

@@ -86,7 +86,7 @@ impl Database {
     }
 }
 
-fn map_prompt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
+pub(super) fn map_prompt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
     Ok(Prompt {
         id: row.get(0)?,
         session_id: row.get(1)?,

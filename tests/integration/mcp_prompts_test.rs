@@ -11,7 +11,8 @@ fn should_save_and_retrieve_prompt_via_server() {
     let server = make_server();
     let id = server
         .call_save_prompt(None, "Implement the login feature", Some("myproject"))
-        .unwrap();
+        .unwrap()
+        .id;
     assert!(id > 0);
 
     let prompts = server.call_recent_prompts(Some("myproject"), 10).unwrap();
@@ -49,7 +50,8 @@ fn should_save_prompt_with_session_id() {
         .unwrap();
     let id = server
         .call_save_prompt(Some(session_id), "Fix the bug", Some("proj"))
-        .unwrap();
+        .unwrap()
+        .id;
     assert!(id > 0);
 
     let prompts = server.call_recent_prompts(Some("proj"), 10).unwrap();

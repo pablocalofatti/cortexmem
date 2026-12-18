@@ -47,6 +47,6 @@ impl Database {
     }
 }
 
-fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
+pub(super) fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
     embedding.iter().flat_map(|f| f.to_le_bytes()).collect()
 }

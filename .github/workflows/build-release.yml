@@ -1,0 +1,118 @@
+name: Build release binaries
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Release binaries are built with this exact toolchain; bump it deliberately (CI uses the same one).
+  RUST_TOOLCHAIN: 1.93.0
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: cortexmem-linux-x64.tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: cortexmem-linux-arm64.tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: cortexmem-darwin-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add "$TARGET"
+
+      - name: Install cross-compilation tools
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Smoke test
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          BIN="target/${TARGET}/release/cortexmem"
+          if [ "$TARGET" = "aarch64-unknown-linux-gnu" ]; then
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "$BIN" --version
+          else
+            "$BIN" --version
+          fi
+
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: tar -czf "$ARCHIVE" -C "target/${TARGET}/release" cortexmem
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  build-optional:
+    name: build (x86_64-apple-darwin, optional)
+    runs-on: macos-latest
+    continue-on-error: true
+    env:
+      TARGET: x86_64-apple-darwin
+      ARCHIVE: cortexmem-darwin-x64.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add "$TARGET"
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" --features ort-load-dynamic
+
+      - name: Smoke test
+        run: |
+          BIN="target/${TARGET}/release/cortexmem"
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 "$BIN" --version
+          else
+            echo "::warning::Rosetta is not available on this runner; skipping the x86_64 smoke test"
+            file "$BIN" | grep -q 'x86_64'
+          fi
+
+      - name: Package
+        run: tar -czf "$ARCHIVE" -C "target/${TARGET}/release" cortexmem
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cortexmem-darwin-x64.tar.gz
+          path: cortexmem-darwin-x64.tar.gz
+          if-no-files-found: error

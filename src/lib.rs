@@ -7,6 +7,7 @@ pub mod embed;
 pub mod http;
 pub mod mcp;
 pub mod memory;
+pub mod project;
 pub mod search;
 pub mod sync;
 pub mod tui;

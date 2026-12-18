@@ -69,6 +69,19 @@ impl Database {
         Ok(())
     }
 
+    pub fn list_sessions_for_projects(&self, projects: &[String]) -> Result<Vec<Session>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, project, directory, summary, started_at, ended_at
+             FROM sessions
+             WHERE json_array_length(?1) = 0 OR project IN (SELECT value FROM json_each(?1))
+             ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([serde_json::to_string(projects)?], row_to_session)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn list_all_sessions_for_export(&self, project: Option<&str>) -> Result<Vec<Session>> {
         match project {
             Some(p) => {

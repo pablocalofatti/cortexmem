@@ -209,3 +209,79 @@ fn should_hard_delete_observation_and_remove_from_fts() {
     let results = server.call_search("to-delete", Some("proj"), None, None, None);
     assert!(results.is_empty());
 }
+
+fn aliased_server() -> CortexMemServer {
+    let map = [(".wt-api-*".to_string(), "legal_contracts_api".to_string())]
+        .into_iter()
+        .collect();
+    test_server().with_project_aliases(cortexmem::project::ProjectAliases::new(&map))
+}
+
+#[test]
+fn mem_save_should_store_canonical_project_when_alias_matches() {
+    let server = aliased_server();
+
+    let saved = server
+        .call_save(
+            ".wt-api-279",
+            "Nonce",
+            "Own nonce manager",
+            "decision",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let obs = server.call_get(saved.id).unwrap().unwrap();
+    assert_eq!(obs.project, "legal_contracts_api");
+}
+
+#[test]
+fn session_start_should_store_canonical_project_when_alias_matches() {
+    let server = aliased_server();
+
+    let session_id = server.call_session_start(".wt-api-279", "/tmp/x").unwrap();
+
+    let session = server.call_get_session(session_id).unwrap().unwrap();
+    assert_eq!(session.project, "legal_contracts_api");
+}
+
+#[test]
+fn context_should_read_canonical_project_when_queried_with_alias_name() {
+    let server = aliased_server();
+    server
+        .call_save(
+            "legal_contracts_api",
+            "Limiter",
+            "RPC read limiter",
+            "decision",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let context = server.call_context(Some(".wt-api-279"), 10).unwrap();
+
+    assert_eq!(context.len(), 1);
+    assert_eq!(context[0].title, "Limiter");
+}
+
+#[test]
+fn save_prompt_should_store_canonical_project_when_alias_matches() {
+    let server = aliased_server();
+
+    server
+        .call_save_prompt(None, "fix the nonce", Some(".wt-api-279"))
+        .unwrap();
+
+    let prompts = server
+        .call_recent_prompts(Some("legal_contracts_api"), 10)
+        .unwrap();
+    assert_eq!(prompts.len(), 1);
+}

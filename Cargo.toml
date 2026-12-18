@@ -1,6 +1,6 @@
 [package]
 name = "cortexmem"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 license = "MIT"
 description = "Persistent vector memory for AI coding agents"
@@ -14,10 +14,12 @@ rmcp = { version = "1.1", features = ["server", "transport-io"] }
 rusqlite = { version = "0.38", features = ["bundled", "vtab"] }
 sqlite-vec = "0.1"
 fastembed = "5.12"
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic"], optional = true }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1"
 schemars = "1"
 sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
@@ -43,6 +45,7 @@ reqwest = { version = "0.12", features = ["json"], optional = true }
 [features]
 default = []
 cloud = ["sqlx-core", "sqlx-postgres", "jsonwebtoken", "argon2", "reqwest"]
+ort-load-dynamic = ["fastembed/ort-load-dynamic", "dep:ort"]
 
 [dev-dependencies]
 tempfile = "3"
@@ -122,6 +125,10 @@ name = "http_test"
 path = "tests/integration/http_test.rs"
 
 [[test]]
+name = "http_auth_test"
+path = "tests/integration/http_auth_test.rs"
+
+[[test]]
 name = "sync_db_test"
 path = "tests/integration/sync_db_test.rs"
 
@@ -160,6 +167,42 @@ path = "tests/integration/autotag_test.rs"
 [[test]]
 name = "feedback_test"
 path = "tests/integration/feedback_test.rs"
+
+[[test]]
+name = "redact_test"
+path = "tests/integration/redact_test.rs"
+
+[[test]]
+name = "redact_corpus_test"
+path = "tests/integration/redact_corpus_test.rs"
+
+[[test]]
+name = "cli_config_test"
+path = "tests/integration/cli_config_test.rs"
+
+[[test]]
+name = "scrub_test"
+path = "tests/integration/scrub_test.rs"
+
+[[test]]
+name = "transfer_test"
+path = "tests/integration/transfer_test.rs"
+
+[[test]]
+name = "export_filter_test"
+path = "tests/integration/export_filter_test.rs"
+
+[[test]]
+name = "project_test"
+path = "tests/integration/project_test.rs"
+
+[[test]]
+name = "model_config_test"
+path = "tests/integration/model_config_test.rs"
+
+[[test]]
+name = "secret_gate_test"
+path = "tests/integration/secret_gate_test.rs"
 
 [profile.release]
 lto = true

@@ -28,3 +28,17 @@ target
 
 # Worktrees
 .worktrees/
+
+# iCloud / Finder duplicates ("name 2.ext"); listed per extension so files like "Figure 2.png" stay tracked
+* 2.rs
+* 2.md
+* 2.toml
+* 2.json
+* 2.lock
+* 2.yml
+* 2.yaml
+* 2.sh
+* 2.js
+
+# Minion run state
+.minion/

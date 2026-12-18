@@ -6,29 +6,92 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+env:
+  # Keep in sync with build-release.yml so lints and release builds use the same compiler.
+  RUST_TOOLCHAIN: 1.93.0
+
 jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: clippy, rustfmt
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format check
         run: cargo fmt --check
 
       - name: Lint
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
       - name: Lint (cloud feature)
-        run: cargo clippy --features cloud -- -D warnings
+        run: cargo clippy --all-targets --locked --features cloud -- -D warnings
 
       - name: Test (cloud feature)
-        run: cargo test --features cloud --test cloud_auth_test --verbose
+        run: cargo test --locked --features cloud --test cloud_auth_test --verbose
+
+      - name: Test (cloud sync engine)
+        run: cargo test --locked --features cloud --lib sync::engine --verbose
+
+      - name: Lint (ort-load-dynamic feature)
+        run: cargo clippy --all-targets --locked --features ort-load-dynamic -- -D warnings
+
+      - name: Test (ort-load-dynamic feature)
+        run: cargo test --locked --features ort-load-dynamic --lib load_dynamic
+
+  installers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: install.sh tests
+        run: sh scripts/tests/install_test.sh
+
+      - name: npm installer tests
+        working-directory: npm
+        run: npm test
+
+      - name: npm version matches Cargo.toml
+        run: |
+          sh scripts/tests/sync_npm_version_test.sh
+          sh scripts/sync-npm-version.sh --check
+
+      - name: npm pack
+        working-directory: npm
+        run: npm pack --dry-run
+
+  workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Actions are pinned by commit SHA
+        run: |
+          sh scripts/tests/check_action_pins_test.sh
+          sh scripts/check-action-pins.sh
+
+      - name: actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -color -shellcheck=

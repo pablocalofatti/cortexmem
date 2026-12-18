@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use super::detect::Detector;
+use super::redact::engine::MARKER_PREFIX;
+
 const MAX_CONCEPTS: usize = 8;
 const MIN_WORD_LENGTH: usize = 3;
 const MIN_FACT_LENGTH: usize = 20;
+const MARKER_SUFFIX: char = ']';
 pub const DEFAULT_KEYWORD_LIMIT: usize = 6;
 
 /// Common English stop words to exclude from keyword extraction.
@@ -56,6 +60,24 @@ fn stem(word: &str) -> String {
     w
 }
 
+/// `text` with every `[REDACTED:<kind>]` marker replaced by a space, so marker words never
+/// become concepts.
+fn without_redaction_markers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(MARKER_PREFIX) {
+        let after = &rest[start + MARKER_PREFIX.len()..];
+        let Some(len) = after.find(MARKER_SUFFIX) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push(' ');
+        rest = &after[len + MARKER_SUFFIX.len_utf8()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Tokenize text into lowercase words, filtering out non-alpha and short tokens.
 fn tokenize(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
@@ -66,11 +88,42 @@ fn tokenize(text: &str) -> Vec<String> {
 
 /// Extract top-N keywords from text using TF scoring with stop word removal.
 pub fn extract_keywords(text: &str, limit: usize) -> Vec<String> {
+    extract_keywords_excluding(text, limit, &[])
+}
+
+/// The lowercase words of every value `detector` flags in `text`. A concept matching one of
+/// them would copy a credential into a field no gate can recognise as one.
+pub fn secret_words(detector: &Detector, text: &str) -> Vec<String> {
+    detector
+        .secret_values(text)
+        .into_iter()
+        .flat_map(|value| {
+            let mut words = tokenize(value);
+            words.push(value.to_lowercase());
+            words
+        })
+        .collect()
+}
+
+/// Whether `concept` repeats any of `secret_words` (see [`secret_words`]).
+pub fn is_secret_word(concept: &str, secret_words: &[String]) -> bool {
+    let concept = concept.to_lowercase();
+    secret_words
+        .iter()
+        .any(|word| concept.contains(word.as_str()))
+}
+
+/// [`extract_keywords`] without any word of a value `detector` flags in `text`.
+pub fn extract_safe_keywords(text: &str, limit: usize, detector: &Detector) -> Vec<String> {
+    extract_keywords_excluding(text, limit, &secret_words(detector, text))
+}
+
+fn extract_keywords_excluding(text: &str, limit: usize, excluded: &[String]) -> Vec<String> {
     if text.is_empty() {
         return vec![];
     }
 
-    let tokens = tokenize(text);
+    let tokens = tokenize(&without_redaction_markers(text));
     if tokens.is_empty() {
         return vec![];
     }
@@ -78,7 +131,7 @@ pub fn extract_keywords(text: &str, limit: usize) -> Vec<String> {
     // Count term frequency using stemmed forms
     let mut tf: HashMap<String, (usize, String)> = HashMap::with_capacity(tokens.len() / 2); // stem -> (count, original)
     for token in &tokens {
-        if STOP_WORDS.contains(token.as_str()) {
+        if STOP_WORDS.contains(token.as_str()) || is_secret_word(token, excluded) {
             continue;
         }
         let stemmed = stem(token);

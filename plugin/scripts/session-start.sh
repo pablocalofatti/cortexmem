@@ -5,12 +5,16 @@
 
 set -euo pipefail
 
-PROJECT=$(basename "$PWD")
 CORTEXMEM=$(command -v cortexmem 2>/dev/null || echo "")
 
 if [ -z "$CORTEXMEM" ]; then
     echo "cortexmem binary not found. Memory features disabled."
     exit 0
+fi
+
+PROJECT=$("$CORTEXMEM" project detect 2>/dev/null || true)
+if [ -z "$PROJECT" ]; then
+    PROJECT=$(basename "$PWD")
 fi
 
 # Output Memory Protocol instructions

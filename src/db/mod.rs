@@ -1,18 +1,32 @@
+mod allowlist;
 mod feedback;
 mod fts;
+mod model_meta;
 mod observations;
+mod projects;
 mod prompts;
 pub(crate) mod schema;
+mod scrub;
 mod sessions;
 mod sync;
+mod transfer;
 
-pub use sync::{SyncMutation, SyncState};
+pub use sync::{
+    GIT_SYNC_STATE_PREFIX, GitSyncPending, NEVER_SYNCED_AS_OF, SyncCheckpoint, SyncMutation,
+    SyncState,
+};
 mod vector;
 
+pub use allowlist::SecretAllowance;
 pub use fts::FtsResult;
-pub use observations::{NewObservation, Observation};
+pub use model_meta::StoredEmbeddingModel;
+pub(crate) use observations::compute_content_hash;
+pub use observations::{ExportFilter, NewObservation, Observation};
+pub use projects::{ProjectMergeOutcome, ProjectSummary};
 pub use prompts::Prompt;
+pub use scrub::{ObservationScrub, ScrubPlan, TextRow};
 pub use sessions::Session;
+pub use transfer::{ImportBatch, ImportOutcome};
 pub use vector::VecResult;
 
 use std::path::Path;
@@ -24,7 +38,7 @@ use rusqlite::ffi::sqlite3_auto_extension;
 
 static VEC_INIT: Once = Once::new();
 
-fn register_vec_extension() {
+pub(crate) fn register_vec_extension() {
     VEC_INIT.call_once(|| {
         #[allow(clippy::missing_transmute_annotations)]
         unsafe {
@@ -91,6 +105,13 @@ impl Database {
         Ok(!version.is_empty())
     }
 
+    pub(crate) fn immediate_transaction(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    }
+
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -113,9 +134,9 @@ impl Database {
         Ok(())
     }
 
-    /// Delete all vector embeddings (used before reindex with a different model).
-    pub fn delete_all_vectors(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM vec_observations", [])?;
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [key])?;
         Ok(())
     }
 
