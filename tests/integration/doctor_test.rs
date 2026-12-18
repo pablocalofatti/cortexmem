@@ -1,4 +1,6 @@
-use cortexmem::cli::doctor::{CheckStatus, run_checks};
+use std::io::Write;
+
+use cortexmem::cli::doctor::{CheckStatus, check_config, run_checks};
 use cortexmem::db::Database;
 use cortexmem::mcp::CortexMemServer;
 
@@ -51,9 +53,26 @@ fn doctor_should_warn_for_missing_embedding_model() {
 }
 
 #[test]
-fn doctor_should_have_ten_checks() {
+fn doctor_should_have_eleven_checks() {
     let db = Database::open_in_memory().unwrap();
     let server = CortexMemServer::new(db, None);
     let results = run_checks(&server);
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 11);
+}
+
+#[test]
+fn doctor_should_fail_config_check_with_the_invalid_pattern() {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    writeln!(f, "[redaction]").unwrap();
+    writeln!(f, "extra_patterns = [\"FAKE-(unclosed\"]").unwrap();
+    let loaded = cortexmem::config::Config::try_load_from_path(Some(f.path()));
+
+    let result = check_config(&loaded);
+
+    assert_eq!(result.status, CheckStatus::Fail);
+    assert!(
+        result.detail.contains("FAKE-(unclosed"),
+        "{}",
+        result.detail
+    );
 }

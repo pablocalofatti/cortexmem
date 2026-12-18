@@ -26,4 +26,11 @@ impl Database {
         )?;
         Ok(count)
     }
+
+    pub fn count_search_feedback(&self) -> Result<i64> {
+        let count: i64 =
+            self.conn()
+                .query_row("SELECT COUNT(*) FROM search_feedback", [], |row| row.get(0))?;
+        Ok(count)
+    }
 }

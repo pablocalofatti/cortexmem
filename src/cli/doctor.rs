@@ -40,6 +40,7 @@ impl CheckResult {
 pub fn run_checks(server: &CortexMemServer) -> Vec<CheckResult> {
     vec![
         check_binary_version(),
+        check_config(&crate::config::Config::try_load()),
         check_database(server),
         check_schema_version(server),
         check_embedding_model(server),
@@ -50,6 +51,22 @@ pub fn run_checks(server: &CortexMemServer) -> Vec<CheckResult> {
         check_cloud_sync(),
         check_git_sync(),
     ]
+}
+
+/// Report whether config.toml parses and its redaction patterns compile.
+pub fn check_config(loaded: &anyhow::Result<crate::config::Config>) -> CheckResult {
+    match loaded {
+        Ok(_) => CheckResult {
+            name: "Config",
+            status: CheckStatus::Ok,
+            detail: "config.toml valid (or absent)".into(),
+        },
+        Err(e) => CheckResult {
+            name: "Config",
+            status: CheckStatus::Fail,
+            detail: format!("{e:#}"),
+        },
+    }
 }
 
 /// Print formatted diagnostic output to stdout.

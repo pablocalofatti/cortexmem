@@ -3,14 +3,22 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use cortexmem::db::Database;
+use cortexmem::http::{HttpSecurity, HttpToken};
 use cortexmem::mcp::CortexMemServer;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+const TEST_TOKEN: &str = "test-token-FAKEfakeFAKEfake0000000000000000";
+
 fn test_app() -> axum::Router {
     let db = Database::open_in_memory().unwrap();
     let server = Arc::new(CortexMemServer::new(db, None));
-    cortexmem::http::build_router(server)
+    let security = HttpSecurity::new(HttpToken::new(TEST_TOKEN.to_string()).unwrap(), &[]).unwrap();
+    cortexmem::http::build_router(server, security)
+}
+
+fn authed(builder: axum::http::request::Builder) -> axum::http::request::Builder {
+    builder.header("authorization", format!("Bearer {TEST_TOKEN}"))
 }
 
 async fn body_json(resp: axum::response::Response) -> serde_json::Value {
@@ -38,7 +46,7 @@ async fn should_create_and_get_observation() {
     let resp = app
         .clone()
         .oneshot(
-            Request::post("/observations")
+            authed(Request::post("/observations"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_string(&serde_json::json!({
@@ -61,7 +69,7 @@ async fn should_create_and_get_observation() {
 
     let resp = app
         .oneshot(
-            Request::get(format!("/observations/{id}").as_str())
+            authed(Request::get(format!("/observations/{id}").as_str()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -77,7 +85,7 @@ async fn should_return_404_for_missing_observation() {
     let app = test_app();
     let resp = app
         .oneshot(
-            Request::get("/observations/99999")
+            authed(Request::get("/observations/99999"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -93,7 +101,7 @@ async fn should_soft_delete_observation() {
     let resp = app
         .clone()
         .oneshot(
-            Request::post("/observations")
+            authed(Request::post("/observations"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_string(&serde_json::json!({
@@ -112,7 +120,7 @@ async fn should_soft_delete_observation() {
 
     let resp = app
         .oneshot(
-            Request::delete(format!("/observations/{id}").as_str())
+            authed(Request::delete(format!("/observations/{id}").as_str()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -130,7 +138,7 @@ async fn should_hard_delete_observation() {
     let resp = app
         .clone()
         .oneshot(
-            Request::post("/observations")
+            authed(Request::post("/observations"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_string(&serde_json::json!({
@@ -150,9 +158,11 @@ async fn should_hard_delete_observation() {
     let resp = app
         .clone()
         .oneshot(
-            Request::delete(format!("/observations/{id}?hard=true").as_str())
-                .body(Body::empty())
-                .unwrap(),
+            authed(Request::delete(
+                format!("/observations/{id}?hard=true").as_str(),
+            ))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -162,7 +172,7 @@ async fn should_hard_delete_observation() {
 
     let resp = app
         .oneshot(
-            Request::get(format!("/observations/{id}").as_str())
+            authed(Request::get(format!("/observations/{id}").as_str()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -177,7 +187,7 @@ async fn should_search_observations() {
 
     app.clone()
         .oneshot(
-            Request::post("/observations")
+            authed(Request::post("/observations"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_string(&serde_json::json!({
@@ -195,7 +205,7 @@ async fn should_search_observations() {
 
     let resp = app
         .oneshot(
-            Request::get("/search?q=index&project=searchproj")
+            authed(Request::get("/search?q=index&project=searchproj"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -212,7 +222,7 @@ async fn should_create_session() {
 
     let resp = app
         .oneshot(
-            Request::post("/sessions")
+            authed(Request::post("/sessions"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_string(&serde_json::json!({
@@ -234,7 +244,7 @@ async fn should_create_session() {
 async fn should_get_stats() {
     let app = test_app();
     let resp = app
-        .oneshot(Request::get("/stats").body(Body::empty()).unwrap())
+        .oneshot(authed(Request::get("/stats")).body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -249,7 +259,7 @@ async fn should_save_and_retrieve_prompt() {
     let resp = app
         .clone()
         .oneshot(
-            Request::post("/prompts")
+            authed(Request::post("/prompts"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_string(&serde_json::json!({
@@ -268,7 +278,7 @@ async fn should_save_and_retrieve_prompt() {
 
     let resp = app
         .oneshot(
-            Request::get("/prompts/recent?project=myproj")
+            authed(Request::get("/prompts/recent?project=myproj"))
                 .body(Body::empty())
                 .unwrap(),
         )

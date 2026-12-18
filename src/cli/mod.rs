@@ -1,7 +1,12 @@
 #[cfg(feature = "cloud")]
 pub mod cloud;
+mod confirm;
 pub mod doctor;
 pub mod export;
+pub mod project;
+pub mod scrub;
+pub mod secrets;
+pub mod serve;
 pub mod setup;
 pub mod sync;
 
@@ -9,9 +14,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::db::Database;
-use crate::embed::EmbeddingManager;
+use crate::config::Config;
 use crate::mcp::CortexMemServer;
+use crate::project::{DEFAULT_PROJECT, ProjectAliases, detect_project_in};
 
 /// Resolve the database path. Respects `CORTEXMEM_DB` env var, falling back to
 /// platform default (~/.local/share/cortexmem/cortexmem.db on Linux,
@@ -27,23 +32,43 @@ pub fn db_path() -> PathBuf {
         })
 }
 
-/// Infer project name from the current working directory basename.
+/// Infer the project from the git main worktree (or the cwd basename), applying configured aliases.
 pub(crate) fn detect_project() -> String {
-    std::env::current_dir()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "default".into())
+    let aliases = project_aliases();
+    match std::env::current_dir() {
+        Ok(dir) => detect_project_in(&dir, &aliases),
+        Err(_) => DEFAULT_PROJECT.to_string(),
+    }
 }
 
-/// Open DB and create a server instance for CLI operations.
-pub fn open_server() -> Result<CortexMemServer> {
-    let path = db_path();
-    std::fs::create_dir_all(path.parent().unwrap())?;
+pub(crate) fn project_aliases() -> ProjectAliases {
+    ProjectAliases::new(&Config::load().projects.aliases)
+}
 
-    let db = Database::open(&path)?;
-    let cache_dir = path.parent().unwrap_or(&path);
-    let embed_mgr = EmbeddingManager::new(cache_dir);
-    Ok(CortexMemServer::new(db, Some(embed_mgr)))
+/// Load config.toml, refusing to continue when it cannot be parsed or holds invalid
+/// redaction patterns, so a broken security config never silently disables redaction.
+pub(crate) fn load_config() -> Result<Config> {
+    Config::try_load().map_err(|e| {
+        anyhow::anyhow!("{e:#}\n(run `cortexmem doctor` to check the config; nothing was changed)")
+    })
+}
+
+/// Open DB and create a server instance for CLI operations. Fails on a broken config.
+pub fn open_server() -> Result<CortexMemServer> {
+    open_server_with(&load_config()?)
+}
+
+/// Open DB with the lenient config loader, for diagnostics that must run on a broken config.
+pub fn open_server_for_diagnostics() -> Result<CortexMemServer> {
+    open_server_with(&Config::load())
+}
+
+fn open_server_with(config: &Config) -> Result<CortexMemServer> {
+    let server = CortexMemServer::open(&db_path(), config)?;
+    if let Some(message) = server.embedding_model_state()?.mismatch_message() {
+        eprintln!("warning: {message}");
+    }
+    Ok(server)
 }
 
 pub fn run_save(
@@ -63,8 +88,8 @@ pub fn run_save(
     )?;
 
     println!(
-        "Saved observation id={} (embedded={})",
-        result.id, result.was_embedded
+        "Saved observation id={} (embedded={}, redacted={})",
+        result.id, result.was_embedded, result.redacted
     );
     Ok(())
 }
@@ -144,19 +169,15 @@ pub fn run_stats() -> Result<()> {
     for (t, count) in &stats.by_type {
         println!("  {t}: {count}");
     }
+    if let Some(hint) = server.memory_lock().embedding_hint()? {
+        println!("\n{hint}");
+    }
     Ok(())
 }
 
 pub fn run_model_status() -> Result<()> {
     let server = open_server()?;
-    let mgr = server.memory_lock();
-    match mgr.embed_mgr() {
-        Some(e) => {
-            let status = e.model_status();
-            println!("Embedding model: {status:?}");
-        }
-        None => println!("Embedding model: disabled"),
-    }
+    println!("Embedding model: {}", server.embedding_model_summary());
     Ok(())
 }
 
@@ -165,13 +186,93 @@ pub fn run_model_download() -> Result<()> {
     let mgr = server.memory_lock();
     match mgr.embed_mgr() {
         Some(e) => {
-            println!("Downloading embedding model...");
+            println!("Downloading embedding model {}...", e.model_name());
             e.download_model()?;
             println!("Model ready.");
         }
         None => println!("Embedding model: disabled (no cache directory)"),
     }
     Ok(())
+}
+
+pub fn run_reindex(missing: bool) -> Result<()> {
+    let model = load_config()?.embedding.model;
+    let server = open_server()?;
+    if missing {
+        println!("Embedding observations without vectors using model: {model}");
+        let (embedded, failed) = server.call_embed_missing()?;
+        println!("Reindex --missing complete: {embedded} embedded, {failed} failed.");
+        return Ok(());
+    }
+
+    println!("Reindexing with model: {model}");
+    let report = server.call_reindex()?;
+    println!(
+        "Reindex complete: {} embedded, {} failed.",
+        report.embedded, report.failed
+    );
+    Ok(())
+}
+
+const AUTO_TAG_FACT_LIMIT: usize = 3;
+
+/// Backfill auto-generated concepts and facts. Fails on a broken config like every other
+/// command that opens the database.
+pub fn run_auto_tag(all: bool) -> Result<()> {
+    let config = load_config()?;
+    let detector =
+        crate::memory::detect::Detector::from_config(&config.redaction, &config.detection);
+    let path = db_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let db = crate::db::Database::open(&path)?;
+    let ids = if all {
+        db.list_all_observation_ids()?
+    } else {
+        db.list_observations_without_concepts()?
+    };
+
+    println!("Auto-tagging {} observations...", ids.len());
+    let mut updated = 0;
+    for id in &ids {
+        if auto_tag_observation(&db, &detector, *id)? {
+            updated += 1;
+        }
+    }
+    println!(
+        "Auto-tagged {updated} observations ({} skipped).",
+        ids.len() - updated
+    );
+    Ok(())
+}
+
+fn auto_tag_observation(
+    db: &crate::db::Database,
+    detector: &crate::memory::detect::Detector,
+    id: i64,
+) -> Result<bool> {
+    let Some(obs) = db.get_observation(id)? else {
+        return Ok(false);
+    };
+    let text = format!("{} {}", obs.title, obs.content);
+    let keywords = crate::memory::autotag::extract_safe_keywords(
+        &text,
+        crate::memory::autotag::DEFAULT_KEYWORD_LIMIT,
+        detector,
+    );
+    let facts = crate::memory::autotag::extract_facts(&obs.content, AUTO_TAG_FACT_LIMIT);
+    let concepts_update = (!keywords.is_empty()).then_some(&keywords);
+    let facts_update = (!facts.is_empty()).then_some(&facts);
+    if concepts_update.is_none() && facts_update.is_none() {
+        return Ok(false);
+    }
+    db.update_observation_fields(id, None, None, concepts_update, facts_update, None)?;
+    if let Err(e) = db.remove_from_fts(id) {
+        tracing::warn!("Could not drop the old search entry of observation {id}: {e}");
+    }
+    db.sync_observation_to_fts(id)?;
+    Ok(true)
 }
 
 pub fn run_compact() -> Result<()> {
@@ -199,8 +300,11 @@ pub fn run_delete(id: i64, hard: bool) -> Result<()> {
 pub fn run_save_prompt(content: String, project: Option<String>) -> Result<()> {
     let server = open_server()?;
     let project = project.unwrap_or_else(detect_project);
-    let id = server.call_save_prompt(None, &content, Some(&project))?;
-    println!("Prompt saved: id={id}");
+    let result = server.call_save_prompt(None, &content, Some(&project))?;
+    println!(
+        "{}",
+        crate::mcp::protocol::format_prompt_save_result(&result)
+    );
     Ok(())
 }
 

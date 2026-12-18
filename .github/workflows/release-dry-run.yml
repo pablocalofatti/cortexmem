@@ -1,0 +1,60 @@
+name: Release dry run
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - Dockerfile
+      - .github/workflows/**
+      - npm/**
+      - scripts/**
+
+permissions:
+  contents: read
+
+jobs:
+  release-dry-run:
+    uses: ./.github/workflows/build-release.yml
+
+  checksums-dry-run:
+    needs: release-dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cortexmem-*.tar.gz
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS with the installer
+        run: |
+          (cd dist && sha256sum cortexmem-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          for ARCHIVE in dist/cortexmem-*.tar.gz; do
+            NAME="$(basename "$ARCHIVE")"
+            CORTEXMEM_INSTALL_LIB=1 sh -c '. scripts/install.sh; verify_checksum "$1" "$2" dist/SHA256SUMS' sh "$ARCHIVE" "$NAME"
+          done
+
+  npm-dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Check npm version matches Cargo.toml
+        run: sh scripts/sync-npm-version.sh --check
+
+      - name: Pack
+        working-directory: npm
+        run: npm pack --dry-run

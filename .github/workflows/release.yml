@@ -5,71 +5,80 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
+
+env:
+  REQUIRED_ARCHIVES: cortexmem-linux-x64.tar.gz cortexmem-linux-arm64.tar.gz cortexmem-darwin-arm64.tar.gz
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: cortexmem-linux-x64.tar.gz
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: cortexmem-linux-arm64.tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: cortexmem-darwin-x64.tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: cortexmem-darwin-arm64.tar.gz
-    runs-on: ${{ matrix.os }}
+  verify-main:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        run: |
-          rustup target add ${{ matrix.target }}
-
-      - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-
-      - name: Build
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package
-        run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../${{ matrix.archive }} cortexmem
-          cd ../../..
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::tag $GITHUB_REF_NAME points to a commit that is not on main"
+            exit 1
+          }
+
+  build:
+    needs: verify-main
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-release.yml
 
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag matches Cargo.toml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh scripts/sync-npm-version.sh --tag "$TAG"
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: cortexmem-*.tar.gz
+          path: dist
           merge-multiple: true
+
+      - name: Check required archives
+        run: |
+          for ARCHIVE in $REQUIRED_ARCHIVES; do
+            test -s "dist/$ARCHIVE" || { echo "::error::missing required archive $ARCHIVE"; exit 1; }
+          done
+          if [ ! -s dist/cortexmem-darwin-x64.tar.gz ]; then
+            echo "::warning::optional archive cortexmem-darwin-x64.tar.gz was not built; releasing without it"
+          fi
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum cortexmem-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/cortexmem-*.tar.gz
 
       - name: Generate changelog
         id: changelog
@@ -83,10 +92,11 @@ jobs:
             RANGE="${TAG}"
           fi
           NOTES=$(git log "$RANGE" --pretty=format:"- %s" 2>/dev/null || echo "- Initial release")
+          DELIM="changelog_$(openssl rand -hex 16)"
           {
-            echo "changelog<<EOF"
+            echo "changelog<<${DELIM}"
             echo "$NOTES"
-            echo "EOF"
+            echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub release
@@ -96,30 +106,41 @@ jobs:
           CHANGELOG: ${{ steps.changelog.outputs.changelog }}
         run: |
           gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" \
             --notes "$CHANGELOG" \
-            cortexmem-*.tar.gz
+            dist/cortexmem-*.tar.gz dist/SHA256SUMS
 
   publish-npm:
     needs: release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '20'
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
-      - name: Sync version
+
+      - name: Sync version from Cargo.toml
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          VERSION="${TAG#v}"
-          cd npm
-          node -e "const p=require('./package.json');p.version='${VERSION}';require('fs').writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
+        run: sh scripts/sync-npm-version.sh --tag "$TAG"
+
+      - name: Test installer
+        working-directory: npm
+        run: npm test
+
       - name: Publish
-        run: cd npm && npm publish
+        working-directory: npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance
 
   publish-docker:
     needs: release
@@ -128,13 +149,17 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build and push
         env:
           TAG: ${{ github.ref_name }}
@@ -148,13 +173,35 @@ jobs:
   update-homebrew:
     needs: release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Trigger homebrew-tap update
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the homebrew-tap update"
+            exit 0
+          fi
           VERSION="${TAG#v}"
-          gh api repos/pablocalofatti/homebrew-tap/dispatches \
-            -f event_type=cortexmem-release \
-            -f "client_payload[version]=${VERSION}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          sha_for() { awk -v name="$1" '$2 == name {print $1}' SHA256SUMS; }
+          ARGS=(-f event_type=cortexmem-release -f "client_payload[version]=${VERSION}")
+          for platform in darwin_arm64 linux_arm64 linux_x64; do
+            SHA=$(sha_for "cortexmem-${platform/_/-}.tar.gz")
+            if [ -z "$SHA" ]; then
+              echo "::error::SHA256SUMS has no entry for ${platform}"
+              exit 1
+            fi
+            ARGS+=(-f "client_payload[sha256_${platform}]=${SHA}")
+          done
+          DARWIN_X64_SHA=$(sha_for cortexmem-darwin-x64.tar.gz)
+          if [ -n "$DARWIN_X64_SHA" ]; then
+            ARGS+=(-f "client_payload[sha256_darwin_x64]=${DARWIN_X64_SHA}")
+          else
+            echo "::warning::darwin-x64 archive missing; the tap update omits it"
+          fi
+          GH_TOKEN="$TAP_TOKEN" gh api repos/pablocalofatti/homebrew-tap/dispatches "${ARGS[@]}"

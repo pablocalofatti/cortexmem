@@ -85,6 +85,7 @@ struct SaveResponse {
     id: i64,
     status: String,
     embedded: bool,
+    redacted: usize,
 }
 
 async fn create_observation(
@@ -113,6 +114,7 @@ async fn create_observation(
             id: result.id,
             status: status.to_string(),
             embedded: result.was_embedded,
+            redacted: result.redacted,
         }),
     ))
 }
@@ -345,8 +347,11 @@ async fn save_prompt(
     State(state): State<SharedState>,
     Json(body): Json<SavePromptBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    let id = state.call_save_prompt(None, &body.content, body.project.as_deref())?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
+    let result = state.call_save_prompt(None, &body.content, body.project.as_deref())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"id": result.id, "redacted": result.redacted})),
+    ))
 }
 
 #[derive(Deserialize)]

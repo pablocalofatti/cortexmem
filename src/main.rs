@@ -56,12 +56,22 @@ enum Commands {
     },
     /// Run compaction (promote/archive observations by decay rules)
     Compact,
-    /// Export all memories to a JSON file
+    /// Export memories (optionally filtered) to a JSON file; soft-deleted rows are kept unless --exclude-deleted
     Export {
+        /// File to write (default: cortexmem-export.json in the current directory)
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        filters: ExportFilterArgs,
+        /// Leave soft-deleted observations out (marks the export partial, so `import --replace` refuses it without --force)
         #[arg(long)]
-        project: Option<String>,
+        exclude_deleted: bool,
+        /// Export even if rows contain detected secrets
+        #[arg(long)]
+        allow_secrets: bool,
+        /// Let these rows (e.g. 12,session:3) through the secret gate for this export only; known token formats stay blocked
+        #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(cortexmem::memory::gate::RowRef))]
+        allow_ids: Vec<cortexmem::memory::gate::RowRef>,
     },
     /// Import memories from a JSON export file
     Import {
@@ -69,6 +79,15 @@ enum Commands {
         /// Replace all existing data instead of merging
         #[arg(long)]
         replace: bool,
+        /// Validate and report counts without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow --replace with a partial (filtered or incremental) export
+        #[arg(long, requires = "replace")]
+        force: bool,
+        /// Skip the --replace confirmation prompt
+        #[arg(long, requires = "replace", conflicts_with = "dry_run")]
+        yes: bool,
     },
     /// Set up cortexmem for your AI agent (interactive wizard)
     Setup,
@@ -92,12 +111,21 @@ enum Commands {
         #[arg(short, long, default_value = "10")]
         limit: i64,
     },
-    /// Start HTTP API server on the given host and port
+    /// Start HTTP API server on the given host and port (requires a bearer token)
     Serve {
         #[arg(short, long, default_value = "7437")]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
+        /// Allow binding to a non-loopback host
+        #[arg(long)]
+        allow_remote: bool,
+        /// Allow cross-origin requests from this origin (repeatable)
+        #[arg(long = "cors-origin")]
+        cors_origins: Vec<String>,
+        /// Print the bearer token to stdout
+        #[arg(long)]
+        show_token: bool,
     },
     /// Launch interactive TUI dashboard
     Tui,
@@ -118,8 +146,37 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
-    /// Drop all vectors and re-embed with the configured model
-    Reindex,
+    /// Re-embed every observation with the configured model (old vectors kept until the new ones are built)
+    Reindex {
+        /// Only embed observations that have no vector yet
+        #[arg(long)]
+        missing: bool,
+    },
+    /// Inspect and consolidate project names
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    /// Redact secrets already stored (irreversible; asks to confirm unless --yes). Without --ids: the save-time known token formats in memories, prompts, feedback, sessions and sync payloads. With --ids: also the gate heuristics, only in those rows and their sync payloads
+    Scrub {
+        /// Report what would be redacted, with masked before/after text, without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Only scrub rows of this single project (default: every project)
+        #[arg(long, conflicts_with = "ids")]
+        project: Option<String>,
+        /// Rows a gate refused, e.g. 12,session:3: redact every detected secret in them, heuristic matches included
+        #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(cortexmem::memory::gate::RowRef))]
+        ids: Vec<cortexmem::memory::gate::RowRef>,
+        /// Skip the confirmation prompt
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
+    },
+    /// Manage rows allowed through the export, git-sync and cloud secret gates
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
     #[cfg(feature = "cloud")]
     /// Cloud sync server and management
     Cloud {
@@ -128,28 +185,111 @@ enum Commands {
     },
 }
 
+#[derive(clap::Args)]
+struct ExportFilterArgs {
+    /// Only export these projects (repeatable or comma-separated, so a name containing a comma cannot be given here; rename it with `project merge`)
+    #[arg(long, value_delimiter = ',')]
+    project: Vec<String>,
+    /// Only export these observation types (repeatable or comma-separated)
+    #[arg(long = "type", value_delimiter = ',')]
+    types: Vec<String>,
+    /// Observation ids to leave out (repeatable or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    exclude_ids: Vec<i64>,
+    /// File with observation ids to leave out (comma, space or newline separated; # comments)
+    #[arg(long)]
+    exclude_file: Option<std::path::PathBuf>,
+    /// Only export observations with id greater than this (use a previous export's max_id); in-place updates and deletes of older ids are not included
+    #[arg(long)]
+    since_id: Option<i64>,
+    /// Only export observations updated on or after this date (YYYY-MM-DD or RFC 3339)
+    #[arg(long)]
+    since: Option<String>,
+    /// Only export observations with this scope (the protocol writes project or global; other stored scopes match verbatim)
+    #[arg(long, value_parser = cortexmem::cli::export::parse_export_scope)]
+    scope: Option<String>,
+    /// Only export observations whose topic_key starts with this prefix
+    #[arg(long)]
+    topic_prefix: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum GitSyncAction {
     /// Initialize git sync repository
     Init {
+        /// Remote repository to clone (default: create a local repository with no remote)
         #[arg(long)]
         repo: Option<String>,
+        /// Directory for the sync repository, remembered for run, status and auto (default: git-sync next to the database)
         #[arg(long)]
         path: Option<std::path::PathBuf>,
     },
-    /// Run a single sync cycle
+    /// Run a single sync cycle: secret scan (aborts before git if secrets are found), pull, import, publish rows changed since the last checkpoint and not yet in any chunk, push.
+    /// Topic-key and in-place updates sync too; a higher revision_count wins, then the newer updated_at. Reads never change updated_at, so it only reflects content edits.
     Run {
+        /// Project to sync (default: detected from the current directory, aliases applied)
+        #[arg(long)]
+        project: Option<String>,
+        /// Let these rows (e.g. 12,session:3) through the secret gate for this run only; known token formats stay blocked
+        #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(cortexmem::memory::gate::RowRef))]
+        allow_ids: Vec<cortexmem::memory::gate::RowRef>,
+    },
+    /// Show sync status for a project (default: the project detected for the current directory)
+    Status {
+        /// Project to report (default: detected from the current directory, aliases applied)
         #[arg(long)]
         project: Option<String>,
     },
-    /// Show sync status
-    Status,
-    /// Run auto-sync on an interval
+    /// Run auto-sync on an interval; a failed cycle (database busy, git or network error, secret gate) is printed, recorded for `git-sync status` and retried with exponential backoff capped at one hour, or at the interval when that is longer
     Auto {
-        #[arg(long, default_value = "300")]
+        /// Seconds between cycles (at least 1)
+        #[arg(long, default_value = "300", value_parser = clap::value_parser!(u64).range(1..))]
         interval: u64,
+        /// Project to sync (default: detected from the current directory, aliases applied)
         #[arg(long)]
         project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsAction {
+    /// Mark rows a gate flagged as not secret; the allowance ends when the row is edited, and known token formats stay blocked
+    Allow {
+        /// Rows to allow, e.g. 12 session:3 (space or comma separated)
+        #[arg(required = true, value_delimiter = ',', value_parser = clap::value_parser!(cortexmem::memory::gate::RowRef))]
+        ids: Vec<cortexmem::memory::gate::RowRef>,
+        /// Why the flagged text is not a secret (shown by `secrets list`)
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// List allowed rows and whether each allowance still matches the row
+    List,
+    /// Remove allowances so the rows are scanned again
+    Revoke {
+        /// Rows to revoke, e.g. 12 session:3
+        #[arg(required = true, value_delimiter = ',', value_parser = clap::value_parser!(cortexmem::memory::gate::RowRef))]
+        ids: Vec<cortexmem::memory::gate::RowRef>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectAction {
+    /// List projects with observation and session counts
+    List,
+    /// Print the project name detected for the current directory
+    Detect,
+    /// Rename a project everywhere (observations, search index, sessions, prompts)
+    Merge {
+        /// Project name to retire
+        from: String,
+        /// Project name that receives every row
+        to: String,
+        /// Report what would be moved and retired without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the confirmation prompt
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
     },
 }
 
@@ -161,11 +301,16 @@ enum ModelAction {
     Status,
 }
 
+const DEFAULT_LOG_FILTER: &str = "warn";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)),
+        )
         .with_ansi(false)
         .init();
 
@@ -174,9 +319,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Mcp => {
             tracing::info!("MCP server starting...");
-            let db_path = cortexmem::cli::db_path();
-            std::fs::create_dir_all(db_path.parent().unwrap())?;
-            cortexmem::mcp::start_mcp_server(db_path.to_str().unwrap()).await
+            cortexmem::mcp::start_mcp_server(&cortexmem::cli::db_path()).await
         }
         Commands::Save {
             title,
@@ -200,8 +343,43 @@ async fn main() -> anyhow::Result<()> {
             ModelAction::Status => cortexmem::cli::run_model_status(),
         },
         Commands::Compact => cortexmem::cli::run_compact(),
-        Commands::Export { output, project } => cortexmem::cli::export::run_export(output, project),
-        Commands::Import { file, replace } => cortexmem::cli::export::run_import(file, replace),
+        Commands::Export {
+            output,
+            filters,
+            exclude_deleted,
+            allow_secrets,
+            allow_ids,
+        } => cortexmem::cli::export::run_export(
+            output,
+            filters.exclude_file.as_deref(),
+            cortexmem::memory::transfer::ExportOptions {
+                projects: filters.project,
+                types: filters.types,
+                exclude_ids: filters.exclude_ids,
+                since_id: filters.since_id,
+                since: filters.since,
+                scope: filters.scope,
+                topic_prefix: filters.topic_prefix,
+                exclude_deleted,
+                allow_secrets,
+                allow_ids,
+            },
+        ),
+        Commands::Import {
+            file,
+            replace,
+            dry_run,
+            force,
+            yes,
+        } => cortexmem::cli::export::run_import(
+            file,
+            cortexmem::memory::transfer::ImportOptions {
+                replace,
+                dry_run,
+                force,
+            },
+            yes,
+        ),
         Commands::Setup => cortexmem::cli::setup::run_setup(),
         Commands::Delete { id, hard } => cortexmem::cli::run_delete(id, hard),
         Commands::SavePrompt { content, project } => {
@@ -210,34 +388,24 @@ async fn main() -> anyhow::Result<()> {
         Commands::RecentPrompts { project, limit } => {
             cortexmem::cli::run_recent_prompts(project, limit)
         }
-        Commands::Serve { port, host } => {
-            let db_path = cortexmem::cli::db_path();
-            std::fs::create_dir_all(db_path.parent().unwrap())?;
-            let db = cortexmem::db::Database::open(&db_path)?;
-            let config = cortexmem::config::Config::load();
-            db.set_meta("embedding_model", &config.embedding.model).ok();
-            let cache_dir = db_path.parent().unwrap().to_path_buf();
-            let embed_mgr = cortexmem::embed::EmbeddingManager::new_with_model(
-                &cache_dir,
-                &config.embedding.model,
-            );
-            let server =
-                std::sync::Arc::new(cortexmem::mcp::CortexMemServer::new(db, Some(embed_mgr)));
-            cortexmem::http::start_http_server(server, &host, port).await
+        Commands::Serve {
+            port,
+            host,
+            allow_remote,
+            cors_origins,
+            show_token,
+        } => {
+            cortexmem::cli::serve::run_serve(cortexmem::cli::serve::ServeOptions {
+                host,
+                port,
+                allow_remote,
+                cors_origins,
+                show_token,
+            })
+            .await
         }
         Commands::Tui => {
-            let db_path = cortexmem::cli::db_path();
-            std::fs::create_dir_all(db_path.parent().unwrap())?;
-            let db = cortexmem::db::Database::open(&db_path)?;
-            let config = cortexmem::config::Config::load();
-            db.set_meta("embedding_model", &config.embedding.model).ok();
-            let cache_dir = db_path.parent().unwrap().to_path_buf();
-            let embed_mgr = cortexmem::embed::EmbeddingManager::new_with_model(
-                &cache_dir,
-                &config.embedding.model,
-            );
-            let server =
-                std::sync::Arc::new(cortexmem::mcp::CortexMemServer::new(db, Some(embed_mgr)));
+            let server = std::sync::Arc::new(cortexmem::cli::open_server()?);
             cortexmem::tui::run(server)?;
             Ok(())
         }
@@ -245,14 +413,18 @@ async fn main() -> anyhow::Result<()> {
             GitSyncAction::Init { repo, path } => {
                 cortexmem::cli::sync::run_sync_init(repo.as_deref(), path.as_deref())
             }
-            GitSyncAction::Run { project } => cortexmem::cli::sync::run_sync(project.as_deref()),
-            GitSyncAction::Status => cortexmem::cli::sync::run_sync_status(),
+            GitSyncAction::Run { project, allow_ids } => {
+                cortexmem::cli::sync::run_sync(project.as_deref(), &allow_ids)
+            }
+            GitSyncAction::Status { project } => {
+                cortexmem::cli::sync::run_sync_status(project.as_deref())
+            }
             GitSyncAction::Auto { interval, project } => {
                 cortexmem::cli::sync::run_sync_auto(interval, project.as_deref()).await
             }
         },
         Commands::Doctor { fix } => {
-            let server = cortexmem::cli::open_server()?;
+            let server = cortexmem::cli::open_server_for_diagnostics()?;
             let results = cortexmem::cli::doctor::run_checks(&server);
             cortexmem::cli::doctor::print_results(&results);
             if fix {
@@ -260,127 +432,43 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::AutoTag { all } => {
-            let db_path = cortexmem::cli::db_path();
-            std::fs::create_dir_all(db_path.parent().unwrap())?;
-            let db = cortexmem::db::Database::open(&db_path)?;
-
-            let ids = if all {
-                db.list_all_observation_ids()?
-            } else {
-                db.list_observations_without_concepts()?
-            };
-
-            println!("Auto-tagging {} observations...", ids.len());
-            let mut updated = 0;
-
-            for id in &ids {
-                if let Ok(Some(obs)) = db.get_observation(*id) {
-                    let text = format!("{} {}", obs.title, obs.content);
-                    let keywords = cortexmem::memory::autotag::extract_keywords(
-                        &text,
-                        cortexmem::memory::autotag::DEFAULT_KEYWORD_LIMIT,
-                    );
-                    let facts = cortexmem::memory::autotag::extract_facts(&obs.content, 3);
-
-                    let concepts_update = if keywords.is_empty() {
-                        None
-                    } else {
-                        Some(&keywords)
-                    };
-                    let facts_update = if facts.is_empty() { None } else { Some(&facts) };
-
-                    if concepts_update.is_some() || facts_update.is_some() {
-                        db.update_observation_fields(
-                            *id,
-                            None,
-                            None,
-                            concepts_update,
-                            facts_update,
-                            None,
-                        )?;
-                        // Re-sync FTS
-                        db.remove_from_fts(*id).ok();
-                        db.sync_observation_to_fts(*id)?;
-                        updated += 1;
-                    }
-                }
+        Commands::AutoTag { all } => cortexmem::cli::run_auto_tag(all),
+        Commands::Reindex { missing } => cortexmem::cli::run_reindex(missing),
+        Commands::Project { action } => match action {
+            ProjectAction::List => cortexmem::cli::project::run_project_list(),
+            ProjectAction::Detect => {
+                cortexmem::cli::project::run_project_detect();
+                Ok(())
             }
-
-            println!(
-                "Auto-tagged {updated} observations ({} skipped).",
-                ids.len() - updated
-            );
-            Ok(())
-        }
-        Commands::Reindex => {
-            let config = cortexmem::config::Config::load();
-            let db_path = cortexmem::cli::db_path();
-            std::fs::create_dir_all(db_path.parent().unwrap())?;
-            let db = cortexmem::db::Database::open(&db_path)?;
-            let cache_dir = db_path.parent().unwrap().to_path_buf();
-            let embed_mgr = cortexmem::embed::EmbeddingManager::new_with_model(
-                &cache_dir,
-                &config.embedding.model,
-            );
-
-            println!("Reindexing with model: {}", config.embedding.model);
-            println!("Dropping all existing vectors...");
-            db.delete_all_vectors()?;
-
-            if !embed_mgr.is_model_available() {
-                println!("Downloading model...");
-                embed_mgr.download_model()?;
+            ProjectAction::Merge {
+                from,
+                to,
+                dry_run,
+                yes,
+            } => cortexmem::cli::project::run_project_merge(
+                &from,
+                &to,
+                cortexmem::cli::project::MergeArgs { dry_run, yes },
+            ),
+        },
+        Commands::Scrub {
+            dry_run,
+            project,
+            ids,
+            yes,
+        } => cortexmem::cli::scrub::run_scrub(cortexmem::cli::scrub::ScrubArgs {
+            dry_run,
+            project,
+            ids,
+            yes,
+        }),
+        Commands::Secrets { action } => match action {
+            SecretsAction::Allow { ids, reason } => {
+                cortexmem::cli::secrets::run_secrets_allow(&ids, reason.as_deref())
             }
-
-            let ids = db.list_all_observation_ids()?;
-            println!("Re-embedding {} observations...", ids.len());
-
-            let mut success = 0;
-            let mut failed = 0;
-            for id in &ids {
-                if let Ok(Some(obs)) = db.get_observation(*id) {
-                    let concepts_vec: Vec<&str> = obs
-                        .concepts
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
-                    let facts_vec: Vec<&str> = obs
-                        .facts
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
-                    let search_text = cortexmem::embed::build_search_text(
-                        &obs.title,
-                        &obs.content,
-                        &concepts_vec,
-                        &facts_vec,
-                    );
-                    match embed_mgr.embed(&search_text) {
-                        Ok(embedding) => {
-                            if let Err(e) = db.insert_vector(*id, &embedding) {
-                                tracing::warn!("Failed to insert vector for observation {id}: {e}");
-                                failed += 1;
-                            } else {
-                                success += 1;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to embed observation {id}: {e}");
-                            failed += 1;
-                        }
-                    }
-                }
-            }
-
-            db.set_meta("embedding_model", &config.embedding.model)?;
-            println!("Reindex complete: {success} embedded, {failed} failed.");
-            Ok(())
-        }
+            SecretsAction::List => cortexmem::cli::secrets::run_secrets_list(),
+            SecretsAction::Revoke { ids } => cortexmem::cli::secrets::run_secrets_revoke(&ids),
+        },
         #[cfg(feature = "cloud")]
         Commands::Cloud { action } => cortexmem::cli::cloud::run_cloud(action).await,
     }

@@ -225,7 +225,15 @@ async fn run_sync() -> Result<()> {
     std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
     let db = crate::db::Database::open(&path)?;
 
-    let (pushed, pulled) = crate::sync::engine::sync_once(&db, &sync_config).await?;
+    let app_config = super::load_config()?;
+    let redactor = crate::memory::redact::Redactor::from_config(&app_config.redaction);
+    let detector = crate::memory::detect::Detector::new(&redactor, &app_config.detection);
+    let secrets = crate::sync::engine::CloudSecrets {
+        redactor: &redactor,
+        detector: &detector,
+        allowance: &crate::memory::allowlist::Allowlist::load(&db, &[])?,
+    };
+    let (pushed, pulled) = crate::sync::engine::sync_once(&db, &sync_config, &secrets).await?;
     println!("Sync complete: {pushed} pushed, {pulled} pulled");
     Ok(())
 }

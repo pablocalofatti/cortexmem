@@ -29,17 +29,25 @@ Choose your preferred installation method:
 brew install pablocalofatti/tap/cortexmem
 ```
 
-**npm / npx**
+**npm / npx** (from v1.4.1)
 ```bash
-npm install -g cortexmem
+npm install -g @pablocalofatti/cortexmem
 # or run without installing:
-npx cortexmem setup
+npx @pablocalofatti/cortexmem setup
 ```
+
+> **Warning:** the unscoped npm package `cortexmem` is **not** this project; it belongs to another author. Never run `npm install -g cortexmem` or `npx cortexmem`. Only the scoped `@pablocalofatti/cortexmem` package is published from this repository (with npm provenance).
 
 **Shell installer**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pablocalofatti/cortexmem/main/scripts/install.sh | sh
+# also add ~/.cortexmem/bin to PATH in your shell rc file:
+curl -fsSL https://raw.githubusercontent.com/pablocalofatti/cortexmem/main/scripts/install.sh | sh -s -- --modify-path
 ```
+
+The shell and npm installers verify each download against the release's `SHA256SUMS` and only follow redirects to GitHub release hosts. `SHA256SUMS` ships in the same release as the binary, so it catches corruption but not a tampered release: when the GitHub CLI is installed and logged in (`gh auth login`), the installers also run `gh attestation verify` to check the tarball's build provenance and refuse to install if it fails; without `gh` they print a warning and rely on the checksum alone. You can verify a downloaded tarball yourself with `gh attestation verify cortexmem-<platform>.tar.gz --repo pablocalofatti/cortexmem`. Set `CORTEXMEM_SKIP_ATTESTATION=1` only to install a release published before attestations were added. The shell installer leaves your rc files alone unless you pass `--modify-path`.
+
+**Intel Macs:** the `darwin-x64` build loads ONNX Runtime at runtime instead of bundling it. Install it with `brew install onnxruntime`, or point `ORT_DYLIB_PATH` at a `libonnxruntime.dylib` (1.23 or newer).
 
 **Docker (cloud server only)**
 ```bash
@@ -49,7 +57,7 @@ docker run -p 8080:8080 ghcr.io/pablocalofatti/cortexmem:latest
 
 **From source**
 ```bash
-cargo install --path .
+cargo install --locked --path .
 ```
 
 The embedding model downloads automatically on first use, or download manually:
@@ -182,7 +190,7 @@ Uses the Catppuccin Mocha color theme.
 Share memories across machines with a PostgreSQL-backed sync server. Requires the `cloud` feature flag:
 
 ```bash
-cargo install --path . --features cloud
+cargo install --locked --path . --features cloud
 ```
 
 ### Server
@@ -229,14 +237,26 @@ cortexmem git-sync init --repo git@github.com:team/memories.git
 # Run a single sync cycle
 cortexmem git-sync run --project myproject
 
-# Check sync status
-cortexmem git-sync status
+# Keep the sync repository somewhere else (remembered by run, status and auto)
+cortexmem git-sync init --path ~/team-memories
 
-# Auto-sync every 5 minutes
+# Check sync status (defaults to the project detected for this directory)
+cortexmem git-sync status --project myproject
+
+# Auto-sync every 5 minutes (failed cycles are retried with backoff, up to 1h apart)
 cortexmem git-sync auto --interval 300 --project myproject
 ```
 
-Git sync exports observations as JSON chunks, commits/pushes them, then pulls and imports new chunks from teammates. Content-hash dedup prevents duplicates on import.
+Each `git-sync run` does four steps in order:
+
+1. **Secret gate.** Rows waiting to be published are scanned with the tier-2 detector (see [Secret handling](#secret-handling)). If anything is flagged, the sync stops before it touches git and lists each row, field and masked snippet; clean the rows with `cortexmem scrub --ids`, or let false positives through with `cortexmem secrets allow` (or `git-sync run --allow-ids` for one run), then retry.
+2. **Pull and import.** Fetches, rebases and imports teammates' new chunks under `chunks/<project>/`.
+3. **Publish.** Writes the rows changed since the last checkpoint that are not already in a chunk to a new chunk, then commits it.
+4. **Push.**
+
+In-place edits sync too: topic-key upserts, `mem_update` (title, content, concepts, facts or files) and reverts to earlier content. Each row carries a stable `origin_id`, so a content edit replaces the row on other clones instead of adding a copy (rows from v1.4.0 peers fall back to matching by topic key or content). When two clones edit the same row, the higher `revision_count` wins, then the newer `updated_at`. Deletions are **not** propagated. Rows imported by sync have no embeddings until you run `cortexmem reindex --missing`; `stats` and `git-sync run` remind you when any are pending.
+
+Chunks pushed to the shared remote include each row's content, the sync host name (`HOSTNAME`), your git `user.email` and session directories (with your home directory shortened to `~`). Symlinked chunk directories or files in the sync repo are refused or skipped. Project names must match `[A-Za-z0-9._-]`; v1.4.0 projects with spaces or other characters need `cortexmem project merge` or a `[projects.aliases]` entry before they can sync.
 
 ## CLI
 
@@ -257,13 +277,76 @@ cortexmem stats
 cortexmem compact
 
 # Export/Import
-cortexmem export --output backup.json --project myproject
-cortexmem import backup.json          # merge mode (skips duplicates)
-cortexmem import backup.json --replace # replace mode (wipes existing data)
+cortexmem export --output backup.json --project myproject  # refuses if the secret gate flags rows
+cortexmem export --allow-ids 12,session:3  # let rows the gate flagged through for this export only
+cortexmem export --exclude-deleted     # leave soft-deleted rows out (partial: --replace needs --force)
+cortexmem export --since-id 120 --exclude-ids 148        # new rows only: in-place updates and deletes of older ids are not included
+cortexmem import backup.json --dry-run  # validate and report counts, write nothing
+cortexmem import backup.json            # merge mode (skips duplicates), single transaction
+cortexmem import backup.json --replace  # replace mode (wipes observations, sessions, vectors, feedback, tombstones not in the file, git-sync state and every secret allowance)
+cortexmem import part.json --replace --force  # filtered/incremental exports are refused by --replace unless forced
+cortexmem import backup.json --replace --yes  # skip the confirmation prompt (non-interactive)
+cortexmem reindex --missing             # embed imported rows that have no vector yet
+cortexmem reindex                       # re-embed everything (e.g. after changing the model)
+
+# Secrets
+cortexmem scrub --dry-run               # list known token formats in stored data (masked), write nothing
+cortexmem scrub --project myproject     # redact known token formats in place after a confirmation prompt (--yes skips it)
+cortexmem scrub --ids 12,session:3 --dry-run  # preview every finding (heuristics too) in rows a gate refused, masked before/after
+cortexmem scrub --ids 12,session:3      # redact them in those rows and their unpushed sync payloads only
+cortexmem secrets allow 12 --reason "docs placeholder"  # not a secret: let the row through every gate until it changes
+cortexmem secrets list                  # allowed rows, marked stale once the row was edited
+cortexmem secrets revoke 12             # scan the row again
+```
+
+### Secret handling
+
+cortexmem handles secrets in two tiers:
+
+- **Tier 1, at save time (destructive).** Only credentials identified by a fixed vendor prefix or structure are rewritten to `[REDACTED:<kind>]`: AWS access key ids (`AKIA`/`ASIA` + 16 base32 characters with at least one digit; an all-letter id and fill placeholders such as `AKIAXXXX…` only flag the gates), GitLab (`glpat-` and the other `gl*-` prefixes), GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), Anthropic (`sk-ant-`), OpenAI (`sk-proj-` / `sk-svcacct-` / `sk-admin-` + 40 or more characters, or legacy `sk-` + exactly 48 letters and digits; mixed case with digits), Slack (`xox[baprs]-` with a numeric segment, `xapp-`, webhook URLs), Stripe live keys (`sk_live_`, `rk_live_`, `whsec_`), Google API (`AIza` + 35) and OAuth (`GOCSPX-`), npm (`npm_` + 36), Hugging Face, SendGrid, PyPI, DigitalOcean and Telegram tokens, OpenRouter (`sk-or-v1-`), Groq (`gsk_`), xAI (`xai-`), Grafana (`glsa_`), Shopify (`shpat_`, `shpss_`, `shpca_`, `shppa_`), Databricks (`dapi`), Atlassian (`ATATT3`) and Square (`sq0atp-`, `sq0csp-`) keys, Discord webhooks, complete PEM private key blocks (header, base64 body and footer; a header mentioned in prose, a header without a footer and a placeholder body are left alone) and JWTs (`eyJ…`.`eyJ…`.signature). Kebab-case names that start with a token prefix (`sk-1234-fix-login`, `glpat-rotation-policy`, `xoxp-migration-plan-v2`) and documentation stand-ins (`xoxb-your-bot-token`, `glpat-xxxx...`, examples cut short with `...`) are left alone. Connection-string passwords, `aws_secret_access_key` values and `Authorization: Bearer` tokens are tier 2. Your `[redaction] extra_patterns` are tier 1 too. This runs on save, upsert, update, prompts, search feedback, session summaries, `import` (session directories included), git-sync and cloud pulls, and `scrub`. Auto-generated concepts never repeat a value the gates would flag. Code and config such as `config['db']['password']`, `${{ secrets.X }}`, `!Ref DBPassword`, `ConfigService.get<string>('DB_PASSWORD')` or `password=hunter2` are stored as written.
+- **Tier 2, at the gates (non-destructive).** `export`, `git-sync` publishing and `cloud sync` pushes scan with the tier-1 formats plus generic heuristics tuned for recall: `key=value`, `key: value`, `=>`, `:=` and run-on keys (`LLC_DB_PASS=`, `AUTHTOKEN=`, PascalCase values like `password=FakePass`), CLI flags (`-p`, `-a`, `--password`, quoted or not; `sshpass`, `redis-cli`, `mysql`, `docker login`), Markdown (`` Password: `x` ``, `**Password:** x`, `| password | x |`), prose (`password is x`, `client secret is x`, `Password for staging: x`, `password (staging): x`, `password x`, `login with admin / x`, `credentials admin:x`, `the password=letmein for ...`), Spanish labels (`contraseña: x`, `la contraseña es x`, `clave: x`, `secreto: x`), the password of `scheme://user:pass@host` (unless it is a template or format placeholder such as `${DB_PASSWORD}`, `$dbPassword`, `{password}`, `{}`, `{cfg.password}`, `{quote_plus(password)}`, `\(password)`, `%s`, `#{pw}`, `$(DB_PASS)`, `%(password)s` or `[YOUR-PASSWORD]`, a stand-in word such as `password`, a `host:port?query` holding an email, or a `docker://image:tag@sha256:` digest), `aws_secret_access_key` values, `Authorization: Bearer` tokens (not templates, calls, camelCase variables, `UPPER_SNAKE` or lowercase word-list placeholders), PEM key bodies without a footer, Stripe test keys, Mailgun `key-` keys, `.netrc`, XML, Kubernetes env pairs, cookies, basic auth, lowercase hex `sk-` keys (DeepSeek and similar), a high-entropy value stated as a key (`OpenRouter key: ...`, `la key de X es ...`) and `[detection] extra_patterns`. A flagged row is never changed; the gate refuses and lists each row (`12` for an observation, `session:3` for a session), the field and a masked snippet, then the next steps:
+  - `cortexmem scrub --ids <ids> [--dry-run]` redacts every finding in just those rows (and their unpushed sync payloads); `--dry-run` shows each match redacted and as the original text with the value masked;
+  - `cortexmem secrets allow <ids>... [--reason]` marks false positives; the allowance is stored with a fingerprint of the row's scanned fields, so any edit makes it stale and the row is scanned again (`secrets list`, `secrets revoke`);
+  - `--allow-ids <ids>` on `export` and `git-sync run` lets the rows through for that run only;
+  - `export --allow-secrets` skips the whole gate, tier-1 findings included, for a local export only. git-sync and cloud push have no bypass besides allowances.
+
+Tier-1 findings (known token formats and `[redaction]` patterns) cannot be let through git-sync or cloud push, nor by `secrets allow` or `--allow-ids`; only a local `export --allow-secrets` skips them. Scrub them and rotate the credential.
+
+`scrub` cleans this machine's database and the payloads not yet pushed, and sends the clean revision to peers: git-sync republishes the rewritten rows (and the rows it retired as tombstones), and rows the cloud already holds get an `upsert` mutation with the scrubbed text. Secrets that already reached git-sync still stay in older chunk files and in the sync repo's history, and the cloud server's mutation log keeps the earlier payloads. Rotate every leaked credential, rewrite the sync remote's history (for example with `git filter-repo`) and purge the cloud copy.
+
+```bash
+# Projects
+cortexmem project list                  # projects with observation/session counts
+cortexmem project detect                # the project name this directory resolves to
+cortexmem project merge old-name new-name --dry-run  # show what would move
+cortexmem project merge old-name new-name --yes  # move rows from one project into another
 
 # Embedding model
 cortexmem model download
 cortexmem model status
+```
+
+### HTTP API (`cortexmem serve`)
+
+`cortexmem serve` starts a local REST API on `127.0.0.1:7437`. Every route except `/health` requires `Authorization: Bearer <token>`. The token is generated on first start and stored in `http.token` next to the database (mode `0600`); the path is printed on start, the value only with `--show-token`.
+
+```bash
+cortexmem serve                                   # loopback only, no CORS
+cortexmem serve --show-token                      # also print the token to stdout
+cortexmem serve --cors-origin http://localhost:5173  # allow one browser origin (repeatable)
+cortexmem serve --host 0.0.0.0 --allow-remote     # non-loopback hosts are refused without --allow-remote
+curl -H "Authorization: Bearer $(cat "$HOME/Library/Application Support/cortexmem/http.token")" http://127.0.0.1:7437/stats  # macOS
+curl -H "Authorization: Bearer $(cat "$HOME/.local/share/cortexmem/http.token")" http://127.0.0.1:7437/stats              # Linux
+curl -H "Authorization: Bearer $(cat "$(dirname "$CORTEXMEM_DB")/http.token")" http://127.0.0.1:7437/stats              # custom CORTEXMEM_DB
+```
+
+`serve` speaks plain HTTP. With `--allow-remote` the bearer token and every memory cross the network unencrypted, so put a TLS-terminating reverse proxy in front of it (or use an SSH tunnel) instead of exposing the port directly.
+
+CORS origins can also be set in `config.toml`:
+
+```toml
+[http]
+cors_origins = ["http://localhost:5173"]
 ```
 
 ## Architecture
@@ -296,7 +379,7 @@ The easiest way to register cortexmem as an MCP server:
 
 ```bash
 # Install the binary
-cargo install --path .
+cargo install --locked --path .
 
 # Register with Claude Code
 claude mcp add --transport stdio cortexmem -- cortexmem mcp
@@ -344,7 +427,24 @@ If the binary isn't on your `PATH`, use the full path:
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `CORTEXMEM_DB` | Override database file path | `<data_dir>/cortexmem/cortexmem.db` |
-| `RUST_LOG` | Enable debug logging (e.g. `cortexmem=debug`) | off |
+| `RUST_LOG` | Log filter for stderr (e.g. `cortexmem=debug`) | `warn` (warnings and errors only) |
+
+### Configuration file
+
+`config.toml` sits in the platform config directory (`~/Library/Application Support/cortexmem/config.toml` on macOS, `~/.config/cortexmem/config.toml` on Linux):
+
+```toml
+[redaction]
+enabled = true                        # tier 1: redact known token formats on save; when false, the gates still scan with every rule
+extra_patterns = ["INTERNAL-[0-9]{6}"]  # tier 1 user patterns: redacted on save as [REDACTED:custom] and never allowed through a gate
+
+[detection]
+extra_patterns = ["CUSTOMER-[0-9]{8}"]  # tier 2 user patterns: never change stored text, only flag rows at export, git-sync and cloud push
+# An invalid regex in either section (or an unparsable file) makes CLI commands exit with an error and `cortexmem doctor` report it
+
+[projects.aliases]
+"myapp-*" = "myapp"                   # directory names (with * and ? globs) mapped to one project
+```
 
 ### Troubleshooting
 
