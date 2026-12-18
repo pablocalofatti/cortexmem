@@ -10,7 +10,7 @@ keywords = ["memory", "vector-search", "mcp", "ai-agents", "embeddings"]
 categories = ["command-line-utilities", "database"]
 
 [dependencies]
-rmcp = { version = "1.1", features = ["server", "transport-io"] }
+rmcp = { version = "3.14", features = ["server", "transport-io"] }
 rusqlite = { version = "0.38", features = ["bundled", "vtab"] }
 sqlite-vec = "0.1"
 fastembed = "5.12"
